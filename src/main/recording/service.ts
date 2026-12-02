@@ -2,6 +2,7 @@ import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { checkInputs, hasAudioInput, INPUTS_PROBLEM_TEXT } from '@shared/audio-inputs'
 import { CAPTURE_FPS, isQualityPreset, resolveCanvasSize } from '@shared/capture'
+import { sameSourceId } from '@shared/source-id'
 import {
   clockElapsedMs,
   clockPause,
@@ -101,6 +102,7 @@ const DISK_CHECK_INTERVAL_MS = 30_000
 const WINDOW_CHECK_INTERVAL_MS = 1000
 const START_TIMEOUT_MS = 30_000
 const STOP_TIMEOUT_MS = 30_000
+const SWITCH_TIMEOUT_MS = 15_000
 
 function fail(code: RecordingErrorCode, message: string): { ok: false; error: RecordingError } {
   return { ok: false, error: { code, message } }
@@ -122,6 +124,9 @@ interface ActiveSession {
   folder: string
   meeting: MeetingFile
   info: ActiveMeeting
+  /** Fonte gravada agora (muda ao trocar de tela ou janela); o `meeting.json` guarda a inicial. */
+  source: CaptureSourceRef
+  switching: boolean
   clock: ClockSnapshot | null
   recorder: RecorderSession | null
   writers: { video: PartWriter | null; audio: PartWriter }
@@ -254,11 +259,14 @@ export class RecordingService {
           folder,
           name,
           source: meeting.source,
+          sourceId: request.source.kind === 'none' ? null : request.source.id,
           quality: request.quality,
           hasMic: false,
           hasSystemAudio: false,
           videoSize: null
         },
+        source: request.source,
+        switching: false,
         clock: null,
         recorder: null,
         writers: {
@@ -474,6 +482,8 @@ export class RecordingService {
    * fonte já encerra a gravação (`source-ended`).
    */
   private watchWindow(session: ActiveSession, source: CaptureSourceRef): void {
+    if (session.windowTimer) clearInterval(session.windowTimer)
+    session.windowTimer = null
     const probe = this.deps.windowState
     const hwnd = source.kind === 'window' ? parseWindowHandle(source.id) : null
     if (!probe || hwnd === null) return
@@ -536,6 +546,69 @@ export class RecordingService {
     } catch (error) {
       return fail('recorder-failed', messageOf(error))
     }
+  }
+
+  /**
+   * Troca a tela ou janela gravada sem parar: o Vídeo continua no mesmo arquivo (a nova Fonte é
+   * encaixada no canvas, que não muda de tamanho) e o áudio não é tocado. Se a troca falhar, a
+   * gravação segue com a Fonte anterior.
+   */
+  async switchSource(ref: CaptureSourceRef): Promise<Result<null>> {
+    const session = this.session
+    const phase = this.state.phase
+    const recorder = session?.recorder
+    if (
+      !session ||
+      !recorder ||
+      session.stopping ||
+      (phase !== 'recording' && phase !== 'paused')
+    ) {
+      return fail('not-recording', 'Não há gravação em andamento.')
+    }
+    if (session.source.kind === 'none') {
+      return fail('invalid-request', 'Esta gravação é só de áudio; não há tela para trocar.')
+    }
+    if (!isVideoSource(ref)) return fail('invalid-request', 'Fonte de captura inválida.')
+    if (ref.kind === session.source.kind && sameSourceId(ref.id, session.source.id)) {
+      return fail('invalid-request', 'Essa tela ou janela já está sendo gravada.')
+    }
+    if (session.switching) return fail('busy', 'Já há uma troca de tela em andamento.')
+
+    session.switching = true
+    try {
+      if (!(await this.deps.selectSource(ref, false))) {
+        return fail(
+          'source-unavailable',
+          'A tela ou janela escolhida não está mais disponível. Atualize a lista e escolha de novo.'
+        )
+      }
+      if (ref.kind === 'window') {
+        const hwnd = parseWindowHandle(ref.id)
+        if (hwnd !== null) await this.deps.restoreWindow?.(hwnd)
+      }
+      await withTimeout(
+        recorder.send({ name: 'switch-source' }),
+        SWITCH_TIMEOUT_MS,
+        'Troca da tela'
+      )
+    } catch (error) {
+      this.log(`falha ao trocar a fonte: ${messageOf(error)}`)
+      return fail('recorder-failed', `Não foi possível trocar a tela: ${messageOf(error)}`)
+    } finally {
+      session.switching = false
+      await this.deps.selectSource(null).catch(() => undefined)
+    }
+    if (this.session !== session || session.stopping) {
+      return fail('not-recording', 'A gravação terminou durante a troca.')
+    }
+
+    session.source = ref
+    session.info = { ...session.info, source: { kind: ref.kind, name: ref.name }, sourceId: ref.id }
+    session.warnings.delete('window-minimized')
+    this.watchWindow(session, ref)
+    this.log(`fonte trocada para "${ref.name}"`)
+    this.publishActive()
+    return { ok: true, value: null }
   }
 
   // --- Parada e pós-processamento ----------------------------------------------------------
@@ -644,15 +717,21 @@ export class RecordingService {
   }
 }
 
+/** Vindo da UI: confere se é mesmo uma tela ou janela com id e nome. */
+function isVideoSource(ref: CaptureSourceRef): ref is Extract<CaptureSourceRef, { id: string }> {
+  const source = ref as { kind?: unknown; id?: unknown; name?: unknown } | null
+  return (
+    (source?.kind === 'screen' || source?.kind === 'window') &&
+    typeof source.id === 'string' &&
+    source.id !== '' &&
+    typeof source.name === 'string'
+  )
+}
+
 /** O pedido vem da UI: confere a forma antes de usar. */
 function validateRequest(request: StartRecordingRequest): string | null {
-  const source = request.source as { kind?: unknown; id?: unknown; name?: unknown }
-  if (source.kind !== 'none') {
-    if (source.kind !== 'screen' && source.kind !== 'window') return 'Fonte de captura inválida.'
-    if (typeof source.id !== 'string' || source.id === '' || typeof source.name !== 'string') {
-      return 'Fonte de captura inválida.'
-    }
-  }
+  const source = request.source as { kind?: unknown }
+  if (source.kind !== 'none' && !isVideoSource(request.source)) return 'Fonte de captura inválida.'
   if (!isQualityPreset(request.quality)) return 'Qualidade inválida.'
   const mic = request.mic as { deviceId?: unknown; label?: unknown } | null
   if (mic !== null && (typeof mic?.deviceId !== 'string' || typeof mic.label !== 'string')) {

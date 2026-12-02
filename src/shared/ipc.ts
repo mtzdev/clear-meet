@@ -18,6 +18,7 @@ import type { MeetingNote } from './meeting'
 import type {
   AudioLevels,
   CaptureSourceInfo,
+  CaptureSourceRef,
   ListSourcesRequest,
   FinishedRecording,
   PreflightInfo,
@@ -58,6 +59,8 @@ export interface IpcContract {
   'recording:start': { request: StartRecordingRequest; response: Result<null> }
   'recording:pause': { request: void; response: Result<null> }
   'recording:resume': { request: void; response: Result<null> }
+  /** Troca a tela ou janela gravada sem parar; o áudio segue intacto e o Vídeo continua no mesmo arquivo. */
+  'recording:switchSource': { request: CaptureSourceRef; response: Result<null> }
   /** Encerra a gravação e devolve a Reunião já finalizada (também fica em `RecordingState.finished`). */
   'recording:stop': { request: void; response: Result<FinishedRecording> }
   /** A UI já mostrou o resultado da última gravação: limpa `finished` do estado. */
@@ -215,6 +218,10 @@ export interface IpcContract {
   'floating:showMain': { request: void; response: null }
   /** Abre o campo de Anotação (botão da barra; o atalho global faz o mesmo). */
   'notes:openEditor': { request: void; response: null }
+  /** Botão da barra: abre a lista de telas e janelas para trocar a Fonte (de novo, fecha). */
+  'floating:toggleSourcePicker': { request: void; response: null }
+  /** Fecha a lista de Fontes; `restoreFocus` devolve o foco ao app que o tinha ao abrir. */
+  'floating:closeSourcePicker': { request: { restoreFocus: boolean }; response: null }
   /** O usuário começou a digitar: fixa o Instante da Anotação (primeira tecla menos o recuo). */
   'notes:begin': { request: void; response: null }
   /** Salva a Anotação no `meeting.json` e fecha o campo; texto vazio não salva. */
@@ -293,6 +300,7 @@ export const IPC_CHANNELS = {
   'recording:start': true,
   'recording:pause': true,
   'recording:resume': true,
+  'recording:switchSource': true,
   'recording:stop': true,
   'recording:acknowledge': true,
   'meeting:rename': true,
@@ -361,6 +369,8 @@ export const IPC_CHANNELS = {
   'floating:resize': true,
   'floating:showMain': true,
   'notes:openEditor': true,
+  'floating:toggleSourcePicker': true,
+  'floating:closeSourcePicker': true,
   'notes:begin': true,
   'notes:save': true,
   'notes:cancel': true,

@@ -71,13 +71,16 @@ export type RecordingWarning =
 export type StopReason =
   'user' | 'source-ended' | 'low-disk' | 'write-error' | 'recorder-crashed' | 'app-quit'
 
-/** Dados da Reunião em gravação (iguais durante toda a sessão). */
+/** Dados da Reunião em gravação; só a Fonte muda durante a sessão (troca de tela ou janela). */
 export interface ActiveMeeting {
   meetingId: string
   /** Caminho absoluto da pasta da Reunião. */
   folder: string
   name: string
+  /** Fonte gravada agora (a inicial fica no `meeting.json`). */
   source: { kind: CaptureSourceKind; name: string | null }
+  /** Id da Fonte gravada agora; `null` na Reunião só de áudio. */
+  sourceId: string | null
   quality: QualityPreset
   hasMic: boolean
   hasSystemAudio: boolean

@@ -5,6 +5,7 @@ import {
   pickWorkArea,
   placeNoteWindow,
   resolveBarPosition,
+  SOURCE_WINDOW_SIZE,
   type FloatingInfo,
   type Point,
   type Rect
@@ -22,8 +23,8 @@ export interface BarHandle {
   close(): void
 }
 
-/** A janelinha do campo de Anotação. */
-export interface NoteHandle {
+/** Janelinha que abre sob demanda ao lado da barra (campo de Anotação, lista de Fontes). */
+export interface PopupHandle {
   /** Mostra na posição e dá o foco do teclado a ela. */
   showFocused(position: Point): void
   hide(): void
@@ -31,6 +32,12 @@ export interface NoteHandle {
   send<E extends IpcEventName>(event: E, payload: IpcEventPayload<E>): void
   close(): void
 }
+
+/** A janelinha do campo de Anotação. */
+export type NoteHandle = PopupHandle
+
+/** A janelinha com a lista de telas e janelas para trocar a Fonte. */
+export type SourceHandle = PopupHandle
 
 export interface FloatingDeps {
   recording: {
@@ -42,6 +49,7 @@ export interface FloatingDeps {
   displays(): { workAreas: Rect[]; primary: Rect }
   createBar(position: Point, onMoved: (position: Point) => void): BarHandle
   createNote(): NoteHandle
+  createSourcePicker(): SourceHandle
   shortcuts: {
     /** `true` só se o atalho ficou realmente registrado para este app. */
     register(accelerator: string, callback: () => void): boolean
@@ -65,7 +73,7 @@ function messageOf(error: unknown): string {
 }
 
 /**
- * Coordena a barra flutuante e o campo de Anotação durante uma gravação: ao gravar,
+ * Coordena a barra flutuante, o campo de Anotação e a lista de Fontes durante uma gravação: ao gravar,
  * esconde a janela principal e mostra a barra; ao parar, fecha tudo e devolve a principal.
  * O atalho global só existe enquanto grava. Toda a interação com o Electron entra por
  * `FloatingDeps`.
@@ -73,6 +81,8 @@ function messageOf(error: unknown): string {
 export class FloatingController {
   private bar: BarHandle | null = null
   private note: NoteHandle | null = null
+  /** Só existe em gravação com Vídeo: sem Vídeo não há Fonte para trocar. */
+  private sourcePicker: SourceHandle | null = null
   private active = false
   /** A janela principal foi ocultada por nós (no início do pedido de gravação ou ao gravar). */
   private mainHidden = false
@@ -82,6 +92,7 @@ export class FloatingController {
   /** Anotação em edição: `offsetMs` fica `null` até a primeira tecla. */
   private draft: { offsetMs: number | null } | null = null
   private previousForeground: unknown = null
+  private sourceForeground: unknown = null
 
   constructor(private readonly deps: FloatingDeps) {
     this.info = { shortcut: deps.settings().noteShortcut, shortcutRegistered: false }
@@ -101,7 +112,7 @@ export class FloatingController {
     // começo do Vídeo. Se o início falhar (volta a ocioso sem gravar), ela reaparece.
     this.syncTray(state)
     if (state.phase === 'starting') this.hideMain()
-    else if (state.phase === 'recording' || state.phase === 'paused') this.activate()
+    else if (state.phase === 'recording' || state.phase === 'paused') this.activate(state)
     else if (state.phase === 'finalizing' || state.phase === 'idle') {
       this.deactivate()
       this.restoreMain()
@@ -134,12 +145,13 @@ export class FloatingController {
     this.deps.mainWindow.show()
   }
 
-  /** Repassa um evento (estado, nível) à barra. */
+  /** Repassa um evento (estado, nível) à barra; a lista de Fontes só precisa do estado. */
   forwardToBar<E extends IpcEventName>(event: E, payload: IpcEventPayload<E>): void {
     this.bar?.send(event, payload)
+    if (event === 'recording:state') this.sourcePicker?.send(event, payload)
   }
 
-  private activate(): void {
+  private activate(state: Extract<RecordingState, { phase: 'recording' | 'paused' }>): void {
     if (this.active) return
     const settings = this.deps.settings()
     try {
@@ -147,6 +159,8 @@ export class FloatingController {
       const position = resolveBarPosition(settings.barPosition, workAreas, primary)
       this.bar = this.deps.createBar(position, (moved) => this.deps.saveBarPosition(moved))
       this.note = this.deps.createNote()
+      this.sourcePicker =
+        state.meeting.source.kind === 'none' ? null : this.deps.createSourcePicker()
     } catch (error) {
       // Sem barra a janela principal continua à vista: a gravação não pode ficar sem controles.
       this.log(`falha ao abrir a barra: ${messageOf(error)}`)
@@ -185,18 +199,21 @@ export class FloatingController {
     }
     this.draft = null
     this.previousForeground = null
+    this.sourceForeground = null
     this.closeWindows()
     this.info = { ...this.info, shortcutRegistered: false }
   }
 
   private closeWindows(): void {
     this.note?.close()
+    this.sourcePicker?.close()
     this.bar?.close()
     this.note = null
+    this.sourcePicker = null
     this.bar = null
   }
 
-  private canNote(): boolean {
+  private isLive(): boolean {
     const phase = this.deps.recording.getState().phase
     return this.active && (phase === 'recording' || phase === 'paused')
   }
@@ -210,7 +227,7 @@ export class FloatingController {
 
   /** Atalho global ou botão de Anotação: abre o campo sobre o app em uso. */
   openEditor(): void {
-    if (!this.note || !this.bar || !this.canNote()) return
+    if (!this.note || !this.bar || !this.isLive()) return
     const { workAreas, primary } = this.deps.displays()
     const bounds = this.bar.getBounds()
     const position = placeNoteWindow(
@@ -269,6 +286,42 @@ export class FloatingController {
       }
     }
     this.note?.hide()
+  }
+
+  /** Botão da barra: abre a lista de telas e janelas sobre o app em uso; com ela aberta, fecha. */
+  toggleSourcePicker(): void {
+    const picker = this.sourcePicker
+    if (!picker || !this.bar || !this.isLive()) return
+    if (picker.isVisible()) {
+      this.closeSourcePicker(true)
+      return
+    }
+    const { workAreas, primary } = this.deps.displays()
+    const bounds = this.bar.getBounds()
+    const position = placeNoteWindow(
+      bounds,
+      SOURCE_WINDOW_SIZE,
+      pickWorkArea(bounds, workAreas, primary)
+    )
+    this.sourceForeground = this.deps.foreground.capture()
+    picker.showFocused(position)
+  }
+
+  /**
+   * Esconde a lista de Fontes. `restoreFocus` devolve o foco ao app que o tinha ao abrir (Esc,
+   * troca feita); ao perder o foco para outro app não se devolve nada: o usuário já escolheu.
+   */
+  closeSourcePicker(restoreFocus: boolean): void {
+    const token = this.sourceForeground
+    this.sourceForeground = null
+    if (restoreFocus && token !== null && token !== undefined) {
+      try {
+        this.deps.foreground.restore(token)
+      } catch (error) {
+        this.log(`não foi possível devolver o foco: ${messageOf(error)}`)
+      }
+    }
+    this.sourcePicker?.hide()
   }
 
   resizeBar(height: unknown): void {

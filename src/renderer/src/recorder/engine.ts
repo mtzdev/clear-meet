@@ -116,8 +116,38 @@ class ChunkedRecorder {
   }
 }
 
+/** Restrições de vídeo da captura: o teto de tamanho e de quadros do preset. */
+function videoConstraints(max: Size): MediaTrackConstraints {
+  return {
+    frameRate: { ideal: CAPTURE_FPS, max: CAPTURE_FPS },
+    width: { max: max.width },
+    height: { max: max.height }
+  }
+}
+
+/** A captura pode vir maior que o pedido: força a redução na origem. */
+async function capSourceSize(track: MediaStreamTrack, max: Size): Promise<Size> {
+  const settings = track.getSettings()
+  const size = { width: settings.width ?? 0, height: settings.height ?? 0 }
+  if (size.width > max.width || size.height > max.height) {
+    await track
+      .applyConstraints({
+        width: { max: max.width },
+        height: { max: max.height },
+        frameRate: { max: CAPTURE_FPS }
+      })
+      .catch(() => undefined)
+  }
+  return size
+}
+
 interface Capture {
   display: MediaStream | null
+  /** Trilha de vídeo da Fonte gravada agora (muda quando a Fonte é trocada); `null` sem Vídeo. */
+  videoTrack: MediaStreamTrack | null
+  /** Teto de tamanho da captura, para a nova Fonte da troca. */
+  max: Size
+  switching: boolean
   mic: MediaStream | null
   context: AudioContext
   video: VideoPipeline | null
@@ -134,6 +164,8 @@ interface Capture {
  */
 export class RecorderEngine {
   private capture: Capture | null = null
+  /** Mesma referência ao registrar e ao remover o `ended` da trilha de vídeo. */
+  private readonly onSourceEnded = (): void => this.bridge.sendEvent({ type: 'source-ended' })
 
   constructor(private readonly bridge: RecorderBridge) {}
 
@@ -163,13 +195,7 @@ export class RecorderEngine {
     if (displayRequest) {
       try {
         display = await navigator.mediaDevices.getDisplayMedia({
-          video: params.hasVideo
-            ? {
-                frameRate: { ideal: CAPTURE_FPS, max: CAPTURE_FPS },
-                width: { max: max.width },
-                height: { max: max.height }
-              }
-            : true,
+          video: params.hasVideo ? videoConstraints(max) : true,
           audio: displayRequest.audio
         })
       } catch (error) {
@@ -190,18 +216,7 @@ export class RecorderEngine {
     let sourceSize: Size | null = null
     if (params.hasVideo) {
       if (!sourceTrack) throw new Error('A captura não entregou vídeo.')
-      const settings = sourceTrack.getSettings()
-      sourceSize = { width: settings.width ?? 0, height: settings.height ?? 0 }
-      if (sourceSize.width > max.width || sourceSize.height > max.height) {
-        // A captura veio maior que o pedido: força a redução na origem.
-        await sourceTrack
-          .applyConstraints({
-            width: { max: max.width },
-            height: { max: max.height },
-            frameRate: { max: CAPTURE_FPS }
-          })
-          .catch(() => undefined)
-      }
+      sourceSize = await capSourceSize(sourceTrack, max)
     }
 
     // 2) Microfone (falha não impede a gravação: ela segue só com o áudio do sistema).
@@ -258,7 +273,7 @@ export class RecorderEngine {
         onFed: () => watchdog?.onFeed(performance.now()),
         onError: (message) => this.report(message)
       })
-      sourceTrack.addEventListener('ended', () => this.bridge.sendEvent({ type: 'source-ended' }))
+      sourceTrack.addEventListener('ended', this.onSourceEnded)
     }
 
     // 5) Gravadores.
@@ -313,6 +328,9 @@ export class RecorderEngine {
 
     this.capture = {
       display,
+      videoTrack: video && sourceTrack ? sourceTrack : null,
+      max,
+      switching: false,
       mic,
       context,
       video,
@@ -403,6 +421,54 @@ export class RecorderEngine {
     return { at: Date.now() }
   }
 
+  /**
+   * Passa a gravar outra tela/janela (a que o main escolheu para este `getDisplayMedia`), sem
+   * parar. Só o vídeo é pedido: o áudio do sistema da captura inicial segue ligado ao mix.
+   * Se algo falhar, a Fonte anterior continua gravando.
+   */
+  async switchSource(): Promise<null> {
+    const capture = this.capture
+    if (!capture?.video || !capture.videoTrack) throw new Error('Esta gravação não tem vídeo')
+    if (capture.switching) throw new Error('Já há uma troca em andamento')
+    capture.switching = true
+    let next: MediaStreamTrack | null = null
+    try {
+      let stream: MediaStream
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia({
+          video: videoConstraints(capture.max),
+          audio: false
+        })
+      } catch (error) {
+        throw new Error(`Não foi possível capturar a tela: ${describeMediaError(error)}.`, {
+          cause: error
+        })
+      }
+      next = stream.getVideoTracks()[0] ?? null
+      // Qualquer áudio que viesse junto não entra: o do sistema já está no mix.
+      for (const extra of stream.getAudioTracks()) extra.stop()
+      if (!next) throw new Error('A captura não entregou vídeo.')
+      if (this.capture !== capture) throw new Error('A gravação terminou durante a troca.')
+
+      await capSourceSize(next, capture.max)
+      await capture.video.replaceSource(next)
+
+      // A troca é deliberada: o `ended` da trilha antiga não pode encerrar a gravação.
+      const previous = capture.videoTrack
+      previous.removeEventListener('ended', this.onSourceEnded)
+      previous.stop()
+      capture.videoTrack = next
+      next.addEventListener('ended', this.onSourceEnded)
+      if (next.readyState === 'ended') this.onSourceEnded()
+      next = null
+      return null
+    } finally {
+      // Falhou antes de assumir a trilha nova: libera a captura que ficou aberta.
+      next?.stop()
+      capture.switching = false
+    }
+  }
+
   /** Para os gravadores, espera o último pedaço chegar ao main e libera tudo. */
   async stop(): Promise<null> {
     const capture = this.capture
@@ -411,6 +477,7 @@ export class RecorderEngine {
     for (const timer of capture.timers) window.clearInterval(timer)
     await Promise.all([capture.audioRecorder.stop(), capture.videoRecorder?.stop()])
     await capture.video?.stop()
+    capture.videoTrack?.stop()
     for (const stream of [capture.display, capture.mic]) {
       stream?.getTracks().forEach((track) => track.stop())
     }

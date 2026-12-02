@@ -146,6 +146,52 @@ function Group({ title, children }: { title: string; children: ReactNode }) {
   )
 }
 
+/** Telas e janelas disponíveis, em grupos com miniatura; o chamador põe a moldura e o rótulo. */
+export function SourceGroups({
+  sources,
+  loading,
+  selected,
+  disabled,
+  onSelect
+}: Pick<SourcePickerProps, 'sources' | 'loading' | 'selected' | 'disabled' | 'onSelect'>) {
+  const screens = sources.filter((source) => source.kind === 'screen')
+  const windows = sources.filter((source) => source.kind === 'window')
+
+  return (
+    <>
+      <Group title="Telas">
+        {loading && screens.length === 0
+          ? [0, 1].map((key) => (
+              <div key={key} className="bg-muted aspect-[16/12] animate-pulse rounded-xl" />
+            ))
+          : screens.map((source) => (
+              <SourceCard
+                key={source.id}
+                source={source}
+                selected={isSameSource(selected, toRef(source))}
+                disabled={disabled}
+                onSelect={onSelect}
+              />
+            ))}
+      </Group>
+
+      {windows.length > 0 && (
+        <Group title="Janelas">
+          {windows.map((source) => (
+            <SourceCard
+              key={source.id}
+              source={source}
+              selected={isSameSource(selected, toRef(source))}
+              disabled={disabled}
+              onSelect={onSelect}
+            />
+          ))}
+        </Group>
+      )}
+    </>
+  )
+}
+
 /** Seletor da Fonte de captura: "só áudio", telas e janelas, com miniaturas. */
 export function SourcePicker({
   sources,
@@ -156,9 +202,6 @@ export function SourcePicker({
   onSelect,
   onRefresh
 }: SourcePickerProps) {
-  const screens = sources.filter((source) => source.kind === 'screen')
-  const windows = sources.filter((source) => source.kind === 'window')
-
   return (
     <section className="space-y-4" aria-labelledby="sources-title">
       <div className="flex items-center justify-between">
@@ -176,35 +219,13 @@ export function SourcePicker({
       )}
 
       <div role="radiogroup" aria-labelledby="sources-title" className="space-y-5">
-        <Group title="Telas">
-          {loading && screens.length === 0
-            ? [0, 1].map((key) => (
-                <div key={key} className="bg-muted aspect-[16/12] animate-pulse rounded-xl" />
-              ))
-            : screens.map((source) => (
-                <SourceCard
-                  key={source.id}
-                  source={source}
-                  selected={isSameSource(selected, toRef(source))}
-                  disabled={disabled}
-                  onSelect={onSelect}
-                />
-              ))}
-        </Group>
-
-        {windows.length > 0 && (
-          <Group title="Janelas">
-            {windows.map((source) => (
-              <SourceCard
-                key={source.id}
-                source={source}
-                selected={isSameSource(selected, toRef(source))}
-                disabled={disabled}
-                onSelect={onSelect}
-              />
-            ))}
-          </Group>
-        )}
+        <SourceGroups
+          sources={sources}
+          loading={loading}
+          selected={selected}
+          disabled={disabled}
+          onSelect={onSelect}
+        />
 
         <Group title="Sem vídeo">
           <Card

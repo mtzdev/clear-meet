@@ -59,6 +59,7 @@ function fakeDeps(overrides: Partial<HandlerDeps> = {}): HandlerDeps {
       start: () => Promise.resolve(ok),
       pause: () => Promise.resolve(ok),
       resume: () => Promise.resolve(ok),
+      switchSource: () => Promise.resolve(ok),
       stop: () =>
         Promise.resolve({ ok: false, error: { code: 'not-recording', message: 'não grava' } }),
       acknowledge: () => Promise.resolve()
@@ -192,6 +193,8 @@ function fakeDeps(overrides: Partial<HandlerDeps> = {}): HandlerDeps {
       resizeBar: () => undefined,
       showMain: () => undefined,
       openEditor: () => undefined,
+      toggleSourcePicker: () => undefined,
+      closeSourcePicker: () => undefined,
       beginNote: () => undefined,
       saveNote: () => Promise.resolve(ok),
       cancelNote: () => undefined

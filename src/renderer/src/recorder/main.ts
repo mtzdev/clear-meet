@@ -13,6 +13,8 @@ async function run(command: RecorderCommand): Promise<RecorderResults[keyof Reco
       return engine.pause()
     case 'resume':
       return engine.resume()
+    case 'switch-source':
+      return engine.switchSource()
     case 'stop':
       return engine.stop()
     case 'limiter-check':

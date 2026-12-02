@@ -1,3 +1,4 @@
+import type { WindowFrame } from '@shared/outline'
 import type { WindowTraits } from './filter'
 import { parseWindowHandle } from './window-state'
 
@@ -18,19 +19,26 @@ export interface WindowTools {
    * voltar. Nunca lança.
    */
   restoreIfMinimized(hwnd: number): Promise<void>
+  /**
+   * Retângulo da janela em pixels físicos, sem a sombra invisível das janelas do Windows 10/11, e
+   * se ela está minimizada ou escondida; `'gone'` se não existe mais; `null` se não deu para consultar.
+   */
+  frame(sourceId: string): WindowFrame | 'gone' | null
 }
 
 export const NO_WINDOW_TOOLS: WindowTools = {
   traits: () => null,
   minimizedWindows: () => [],
   executablePath: () => null,
-  restoreIfMinimized: () => Promise.resolve()
+  restoreIfMinimized: () => Promise.resolve(),
+  frame: () => null
 }
 
 const GWL_EXSTYLE = -20
 const WS_EX_TOOLWINDOW = 0x80
 const WS_EX_APPWINDOW = 0x40000
 const WS_EX_NOACTIVATE = 0x08000000
+const DWMWA_EXTENDED_FRAME_BOUNDS = 9
 const DWMWA_CLOAKED = 14
 const SW_SHOWNOACTIVATE = 4
 const GW_OWNER = 4
@@ -87,6 +95,17 @@ export async function loadWindowTools(log: (message: string) => void): Promise<W
     const getAttribute = dwmapi.func(
       'int32 __stdcall DwmGetWindowAttribute(intptr_t hwnd, uint32 attribute, _Out_ int32 *value, uint32 size)'
     )
+
+    // Declarada à parte: se a assinatura com o retângulo não carregar, o contorno cai para
+    // `GetWindowRect` e os filtros de janela continuam funcionando.
+    let getFrameBounds: typeof getAttribute | null = null
+    try {
+      getFrameBounds = dwmapi.func(
+        'int32 __stdcall DwmGetWindowAttribute(intptr_t hwnd, uint32 attribute, _Out_ CM_RECT *value, uint32 size)'
+      )
+    } catch (error) {
+      log(`[window-info] limites estendidos da janela indisponíveis: ${String(error)}`)
+    }
 
     const traits: WindowTraitsProbe = (sourceId) => {
       const hwnd = parseWindowHandle(sourceId)
@@ -189,7 +208,35 @@ export async function loadWindowTools(log: (message: string) => void): Promise<W
       }
     }
 
-    return { traits, minimizedWindows, executablePath, restoreIfMinimized }
+    const frame = (sourceId: string): WindowFrame | 'gone' | null => {
+      const hwnd = parseWindowHandle(sourceId)
+      if (hwnd === null) return null
+      try {
+        if (isWindow(hwnd) === 0) return 'gone'
+        const box = { left: 0, top: 0, right: 0, bottom: 0 }
+        const extended =
+          getFrameBounds !== null &&
+          Number(getFrameBounds(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, box, 16)) === 0
+        if (!extended) getRect(hwnd, box)
+        const cloaked = [0]
+        const status = Number(getAttribute(hwnd, DWMWA_CLOAKED, cloaked, 4))
+        return {
+          rect: {
+            x: box.left,
+            y: box.top,
+            width: Math.max(0, box.right - box.left),
+            height: Math.max(0, box.bottom - box.top)
+          },
+          minimized: isIconic(hwnd) !== 0,
+          visible: isVisible(hwnd) !== 0 && !(status === 0 && (cloaked[0] ?? 0) !== 0)
+        }
+      } catch (error) {
+        log(`[window-info] consulta do retângulo falhou: ${String(error)}`)
+        return null
+      }
+    }
+
+    return { traits, minimizedWindows, executablePath, restoreIfMinimized, frame }
   } catch (error) {
     log(`[window-info] user32/dwmapi indisponíveis, filtros de janela desligados: ${String(error)}`)
     return NO_WINDOW_TOOLS

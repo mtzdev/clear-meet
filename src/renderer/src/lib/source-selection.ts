@@ -1,4 +1,5 @@
 import type { CaptureSourceInfo, CaptureSourceRef } from '@shared/recording'
+import { sameSourceId } from '@shared/source-id'
 
 export const AUDIO_ONLY: CaptureSourceRef = { kind: 'none' }
 
@@ -9,7 +10,7 @@ export function toRef(source: CaptureSourceInfo): CaptureSourceRef {
 export function isSameSource(a: CaptureSourceRef | null, b: CaptureSourceRef | null): boolean {
   if (!a || !b) return a === b
   if (a.kind === 'none' || b.kind === 'none') return a.kind === b.kind
-  return a.kind === b.kind && a.id === b.id
+  return a.kind === b.kind && sameSourceId(a.id, b.id)
 }
 
 /**

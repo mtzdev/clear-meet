@@ -51,6 +51,8 @@ export type RecorderCommand =
   | { name: 'start'; params: RecorderStartParams }
   | { name: 'pause' }
   | { name: 'resume' }
+  /** Troca a tela/janela gravada (a escolhida pelo main no `getDisplayMedia`), sem parar. */
+  | { name: 'switch-source' }
   | { name: 'stop' }
   /** Só para a verificação em desenvolvimento: mede o limitador do mix. */
   | { name: 'limiter-check' }
@@ -61,6 +63,7 @@ export interface RecorderResults {
   start: RecorderStarted
   pause: { at: number }
   resume: { at: number }
+  'switch-source': null
   stop: null
   'limiter-check': LimiterCheckResult
 }

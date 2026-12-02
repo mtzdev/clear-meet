@@ -290,6 +290,16 @@ export class CaptureSources {
     return sources.map(({ id, name }) => ({ id, name }))
   }
 
+  /** Id do monitor (`Display.id`) de uma Fonte do tipo tela, como o `desktopCapturer` informa. */
+  async displayIdOf(sourceId: string): Promise<string | null> {
+    const sources = await desktopCapturer.getSources({
+      types: ['screen'],
+      thumbnailSize: NO_THUMBNAILS
+    })
+    const match = sources.find((source) => sameSource(source.id, sourceId))
+    return match?.display_id ? match.display_id : null
+  }
+
   /**
    * `true` se a fonte existe e foi escolhida; `null` limpa a escolha. `systemAudio` diz se o
    * `getDisplayMedia` deve entregar também o áudio do sistema (loopback).

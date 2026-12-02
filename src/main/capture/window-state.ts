@@ -9,17 +9,7 @@ export type WindowState = 'normal' | 'minimized' | 'gone'
 /** Consulta o estado de uma janela pelo HWND. Nunca lança: na dúvida devolve `'normal'`. */
 export type WindowStateProbe = (hwnd: number) => WindowState
 
-/**
- * HWND de uma Fonte de captura do tipo janela. O id do `desktopCapturer` é
- * `window:<HWND>:<n>` (no Windows o primeiro número é o HWND, em decimal). `null` se o id
- * não tem essa forma (tela, formato desconhecido).
- */
-export function parseWindowHandle(sourceId: string): number | null {
-  const match = /^window:(\d+):\d+$/.exec(sourceId)
-  if (!match?.[1]) return null
-  const hwnd = Number(match[1])
-  return Number.isSafeInteger(hwnd) && hwnd > 0 ? hwnd : null
-}
+export { parseWindowHandle } from '@shared/source-id'
 
 /** Sonda que nunca acusa nada, para quando a consulta nativa não existe (outro SO, falha ao carregar). */
 export const NO_WINDOW_STATE: WindowStateProbe = () => 'normal'

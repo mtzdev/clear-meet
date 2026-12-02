@@ -11,8 +11,18 @@ export interface VideoPipeline {
    * (o gravador de vídeo "morre" em silêncio, de forma intermitente).
    */
   readonly keepAlive: readonly unknown[]
+  /**
+   * Passa a ler quadros de outra fonte, sem mexer no canvas nem na trilha de saída: o gravador
+   * não percebe a troca. A fonte anterior deixa de ser lida (quem a abriu é quem a para).
+   */
+  replaceSource(source: MediaStreamTrack): Promise<void>
   /** Encerra a leitura dos quadros e espera o laço terminar. */
   stop(): Promise<void>
+}
+
+interface SourceLoop {
+  reader: ReadableStreamDefaultReader<VideoFrame>
+  done: Promise<void>
 }
 
 /**
@@ -49,51 +59,57 @@ export function startVideoPipeline(options: {
   const track = output.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack | undefined
   if (!track) throw new Error('O canvas não gerou trilha de vídeo')
 
-  const reader = new MediaStreamTrackProcessor({ track: source }).readable.getReader()
-  const limiter = new FrameRateLimiter(fps)
   let fitKey = ''
   let lastSource: Size = { width: 0, height: 0 }
   let reportedError = false
   let lastSourceAt = performance.now()
+  let stopped = false
   const intervalMs = 1000 / fps
 
-  const loop = (async () => {
-    for (;;) {
-      let result: ReadableStreamReadResult<VideoFrame>
-      try {
-        result = await reader.read()
-      } catch {
-        break
-      }
-      if (result.done) break
-      const frame = result.value
-      try {
-        lastSourceAt = performance.now()
-        // Teto de fps: descarta o excesso se a fonte entregar mais que o pedido.
-        if (!limiter.accept(frame.timestamp)) continue
+  const startLoop = (from: MediaStreamTrack): SourceLoop => {
+    const reader = new MediaStreamTrackProcessor({ track: from }).readable.getReader()
+    // Cada fonte tem a sua base de tempo: o limitador não pode atravessar uma troca.
+    const limiter = new FrameRateLimiter(fps)
+    const done = (async () => {
+      for (;;) {
+        let result: ReadableStreamReadResult<VideoFrame>
+        try {
+          result = await reader.read()
+        } catch {
+          break
+        }
+        if (result.done) break
+        const frame = result.value
+        try {
+          lastSourceAt = performance.now()
+          // Teto de fps: descarta o excesso se a fonte entregar mais que o pedido.
+          if (!limiter.accept(frame.timestamp)) continue
 
-        lastSource = { width: frame.displayWidth, height: frame.displayHeight }
-        const fit = computeFit(lastSource, size)
-        const key = `${fit.width}x${fit.height}@${fit.x},${fit.y}`
-        if (key !== fitKey) {
-          // O encaixe mudou (janela redimensionada): limpa as faixas pretas antes de desenhar.
-          context.fillStyle = '#000'
-          context.fillRect(0, 0, size.width, size.height)
-          fitKey = key
+          lastSource = { width: frame.displayWidth, height: frame.displayHeight }
+          const fit = computeFit(lastSource, size)
+          const key = `${fit.width}x${fit.height}@${fit.x},${fit.y}`
+          if (key !== fitKey) {
+            // O encaixe mudou (janela redimensionada, outra fonte): limpa as faixas pretas antes de desenhar.
+            context.fillStyle = '#000'
+            context.fillRect(0, 0, size.width, size.height)
+            fitKey = key
+          }
+          context.drawImage(frame, fit.x, fit.y, fit.width, fit.height)
+          track.requestFrame()
+          options.onFed()
+        } catch (error) {
+          if (!reportedError) {
+            reportedError = true
+            options.onError(`Erro ao desenhar um quadro: ${String(error)}`)
+          }
+        } finally {
+          frame.close()
         }
-        context.drawImage(frame, fit.x, fit.y, fit.width, fit.height)
-        track.requestFrame()
-        options.onFed()
-      } catch (error) {
-        if (!reportedError) {
-          reportedError = true
-          options.onError(`Erro ao desenhar um quadro: ${String(error)}`)
-        }
-      } finally {
-        frame.close()
       }
-    }
-  })()
+    })()
+    return { reader, done }
+  }
+  let current = startLoop(source)
 
   // Repete o último conteúdo enquanto a fonte está calada (tela/janela parada). Com a fonte
   // ativa nunca entra: só depois de 1,5 intervalo sem quadro dela, o que absorve o jitter.
@@ -115,12 +131,26 @@ export function startVideoPipeline(options: {
 
   return {
     track,
-    keepAlive: [element, context, output, reader],
+    get keepAlive() {
+      return [element, context, output, current.reader]
+    },
     sourceSize: () => lastSource,
+    async replaceSource(next) {
+      if (stopped) throw new Error('A captura de vídeo já foi encerrada')
+      const previous = current
+      // O laço antigo termina antes de o novo começar: nenhum quadro da fonte velha é desenhado
+      // depois do primeiro da nova. O timer de repetição segue alimentando o gravador no intervalo.
+      await previous.reader.cancel().catch(() => undefined)
+      await previous.done
+      if (stopped) throw new Error('A captura de vídeo foi encerrada durante a troca')
+      fitKey = ''
+      current = startLoop(next)
+    },
     async stop() {
+      stopped = true
       window.clearInterval(repeatTimer)
-      await reader.cancel().catch(() => undefined)
-      await loop
+      await current.reader.cancel().catch(() => undefined)
+      await current.done
       track.stop()
     }
   }

@@ -11,6 +11,7 @@ import type { LibraryQuery, LibraryResult, MeetingDetail } from '@shared/library
 import type { MeetingNote } from '@shared/meeting'
 import type {
   CaptureSourceInfo,
+  CaptureSourceRef,
   ListSourcesRequest,
   FinishedRecording,
   PreflightInfo,
@@ -41,6 +42,7 @@ export interface HandlerDeps {
     start(request: StartRecordingRequest): Promise<Result<null>>
     pause(): Promise<Result<null>>
     resume(): Promise<Result<null>>
+    switchSource(source: CaptureSourceRef): Promise<Result<null>>
     stop(): Promise<Result<FinishedRecording>>
     acknowledge(): Promise<void>
   }
@@ -142,6 +144,8 @@ export interface HandlerDeps {
     resizeBar(height: number): void
     showMain(): void
     openEditor(): void
+    toggleSourcePicker(): void
+    closeSourcePicker(restoreFocus: boolean): void
     beginNote(): void
     saveNote(text: string): Promise<Result<null>>
     cancelNote(): void
@@ -205,6 +209,7 @@ export function createIpcHandlers(deps: HandlerDeps): IpcHandlers {
     'recording:start': (request) => deps.recording.start(request),
     'recording:pause': () => deps.recording.pause(),
     'recording:resume': () => deps.recording.resume(),
+    'recording:switchSource': (request) => deps.recording.switchSource(request),
     'recording:stop': () => deps.recording.stop(),
     'recording:acknowledge': async () => {
       await deps.recording.acknowledge()
@@ -318,6 +323,14 @@ export function createIpcHandlers(deps: HandlerDeps): IpcHandlers {
     },
     'notes:openEditor': () => {
       deps.floating.openEditor()
+      return null
+    },
+    'floating:toggleSourcePicker': () => {
+      deps.floating.toggleSourcePicker()
+      return null
+    },
+    'floating:closeSourcePicker': (request) => {
+      deps.floating.closeSourcePicker(request?.restoreFocus === true)
       return null
     },
     'notes:begin': () => {

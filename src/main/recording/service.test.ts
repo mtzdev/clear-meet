@@ -66,6 +66,7 @@ interface Harness {
   free: { value: number | null }
   windowState: { value: WindowState; calls: number[] }
   setStart(result: RecorderStarted | Error): void
+  setSwitch(result: Error | null): void
   setTools(available: boolean): void
   setSourceAvailable(available: boolean): void
   destroyed: () => number
@@ -90,6 +91,7 @@ function createHarness(): Harness {
   const free: { value: number | null } = { value: 100 * GB }
   const windowState: Harness['windowState'] = { value: 'normal', calls: [] }
   let startResult: RecorderStarted | Error = started()
+  let switchResult: Error | null = null
   let tools = true
   let sourceAvailable = true
   let sink: RecorderSink | null = null
@@ -109,6 +111,10 @@ function createHarness(): Harness {
         case 'pause':
         case 'resume':
           return Promise.resolve({ at: now.value }) as Promise<RecorderResults[C]>
+        case 'switch-source':
+          return (switchResult ? Promise.reject(switchResult) : Promise.resolve(null)) as Promise<
+            RecorderResults[C]
+          >
         default:
           return Promise.resolve(null) as Promise<RecorderResults[C]>
       }
@@ -163,6 +169,7 @@ function createHarness(): Harness {
     free,
     windowState,
     setStart: (result) => (startResult = result),
+    setSwitch: (result) => (switchResult = result),
     setTools: (available) => (tools = available),
     setSourceAvailable: (available) => (sourceAvailable = available),
     destroyed: () => destroyed
@@ -733,5 +740,162 @@ describe('RecordingService: Anotações ao vivo', () => {
     const saved = await readMeeting(folder)
     expect(saved.ok && saved.value.issues).toHaveLength(1)
     expect(saved.ok && saved.value.notes).toHaveLength(1)
+  })
+})
+
+describe('RecordingService: troca da Fonte durante a gravação', () => {
+  const otherWindow: CaptureSourceRef = { kind: 'window', id: 'window:2:0', name: 'Planilha' }
+  const otherScreen: CaptureSourceRef = { kind: 'screen', id: 'screen:1:0', name: 'Tela 1' }
+
+  it('troca: escolhe a Fonte sem áudio do sistema, manda o comando, limpa a escolha e atualiza a Fonte ativa', async () => {
+    const h = createHarness()
+    await h.service.start(windowRequest)
+    h.selections.length = 0
+
+    expect(await h.service.switchSource(otherWindow)).toEqual({ ok: true, value: null })
+    expect(h.selections).toEqual([
+      { source: otherWindow, systemAudio: false },
+      { source: null, systemAudio: undefined }
+    ])
+    expect(h.commands.at(-1)).toEqual({ name: 'switch-source' })
+    expect(h.restored).toEqual([1, 2])
+
+    const state = h.service.getState()
+    if (state.phase !== 'recording') throw new Error('deveria estar gravando')
+    expect(state.meeting.source).toEqual({ kind: 'window', name: 'Planilha' })
+    expect(state.meeting.sourceId).toBe('window:2:0')
+    // O nome da Reunião e o meeting.json seguem com a Fonte inicial.
+    expect(state.meeting.name).toBe('Reunião semanal - Meet')
+    const saved = await readMeeting(state.meeting.folder)
+    expect(saved.ok && saved.value.source).toEqual({
+      kind: 'window',
+      name: 'Reunião semanal - Meet'
+    })
+  })
+
+  it('tela: não restaura janela', async () => {
+    const h = createHarness()
+    await h.service.start(windowRequest)
+    expect((await h.service.switchSource(otherScreen)).ok).toBe(true)
+    expect(h.restored).toEqual([1])
+  })
+
+  it('falha do gravador: a gravação segue com a Fonte antiga e a escolha é limpa', async () => {
+    const h = createHarness()
+    await h.service.start(windowRequest)
+    h.selections.length = 0
+    h.setSwitch(new Error('Não foi possível capturar a tela: permissão negada.'))
+
+    const result = await h.service.switchSource(otherWindow)
+    expect(!result.ok && result.error.code).toBe('recorder-failed')
+    expect(!result.ok && result.error.message).toContain('permissão negada')
+    expect(h.selections.at(-1)).toEqual({ source: null, systemAudio: undefined })
+
+    expect(h.service.getState()).toMatchObject({
+      phase: 'recording',
+      meeting: {
+        source: { kind: 'window', name: 'Reunião semanal - Meet' },
+        sourceId: 'window:1:0'
+      }
+    })
+    // Dá para tentar de novo.
+    h.setSwitch(null)
+    expect((await h.service.switchSource(otherWindow)).ok).toBe(true)
+  })
+
+  it('Fonte que sumiu: recusa sem tocar no gravador', async () => {
+    const h = createHarness()
+    await h.service.start(windowRequest)
+    h.setSourceAvailable(false)
+    const result = await h.service.switchSource(otherWindow)
+    expect(!result.ok && result.error.code).toBe('source-unavailable')
+    expect(h.commands.some((command) => command.name === 'switch-source')).toBe(false)
+  })
+
+  it('recusa a mesma Fonte (janelas casam pelo HWND), pedido malformado e sem gravação', async () => {
+    const h = createHarness()
+    expect(await h.service.switchSource(otherWindow)).toMatchObject({
+      ok: false,
+      error: { code: 'not-recording' }
+    })
+    await h.service.start(windowRequest)
+    for (const same of [
+      windowRequest.source,
+      { kind: 'window', id: 'window:1:7', name: 'Outro título' } as const
+    ]) {
+      expect(await h.service.switchSource(same)).toMatchObject({
+        ok: false,
+        error: { code: 'invalid-request' }
+      })
+    }
+    expect(await h.service.switchSource({ kind: 'none' })).toMatchObject({
+      ok: false,
+      error: { code: 'invalid-request' }
+    })
+    expect(await h.service.switchSource({ kind: 'window', id: '', name: 'x' })).toMatchObject({
+      ok: false,
+      error: { code: 'invalid-request' }
+    })
+    expect(h.commands.some((command) => command.name === 'switch-source')).toBe(false)
+  })
+
+  it('gravação só de áudio não tem troca', async () => {
+    const h = createHarness()
+    h.setStart(started({ video: null }))
+    await h.service.start({
+      source: { kind: 'none' },
+      mic: windowRequest.mic,
+      systemAudio: true,
+      quality: '1080p'
+    })
+    expect(await h.service.switchSource(otherWindow)).toMatchObject({
+      ok: false,
+      error: { code: 'invalid-request' }
+    })
+    expect(h.commands.some((command) => command.name === 'switch-source')).toBe(false)
+  })
+
+  it('pausada, permite a troca e continua pausada', async () => {
+    const h = createHarness()
+    await h.service.start(windowRequest)
+    await h.service.pause()
+    expect((await h.service.switchSource(otherWindow)).ok).toBe(true)
+    expect(h.service.getState()).toMatchObject({
+      phase: 'paused',
+      meeting: { sourceId: 'window:2:0' }
+    })
+  })
+
+  it('depois do pedido de parada, recusa', async () => {
+    const h = createHarness()
+    await h.service.start(windowRequest)
+    const stopping = h.service.stop()
+    expect(await h.service.switchSource(otherWindow)).toMatchObject({
+      ok: false,
+      error: { code: 'not-recording' }
+    })
+    await stopping
+  })
+
+  it('o aviso de janela minimizada acompanha a nova Fonte', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const h = createHarness()
+    await h.service.start(windowRequest)
+    h.windowState.value = 'minimized'
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(h.service.getState()).toMatchObject({ warnings: ['window-minimized'] })
+
+    // Para uma tela: o aviso da janela antiga some e ninguém consulta mais o HWND 1.
+    expect((await h.service.switchSource(otherScreen)).ok).toBe(true)
+    expect(h.service.getState()).toMatchObject({ warnings: [] })
+    h.windowState.calls.length = 0
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(h.windowState.calls).toEqual([])
+
+    // Para outra janela: a consulta passa a olhar o HWND novo.
+    expect((await h.service.switchSource(otherWindow)).ok).toBe(true)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(new Set(h.windowState.calls)).toEqual(new Set([2]))
+    expect(h.service.getState()).toMatchObject({ warnings: ['window-minimized'] })
   })
 })

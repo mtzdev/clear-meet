@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { clockPause, clockResume, clockStart } from '@shared/clock'
-import { BAR_SIZE, defaultBarPosition, type Point, type Rect } from '@shared/floating'
+import {
+  BAR_SIZE,
+  defaultBarPosition,
+  SOURCE_WINDOW_SIZE,
+  type Point,
+  type Rect
+} from '@shared/floating'
 import type { IpcEventName, IpcEventPayload } from '@shared/ipc'
 import type { MeetingNote } from '@shared/meeting'
 import type { ActiveMeeting, RecordingState, Result } from '@shared/recording'
@@ -15,6 +21,7 @@ const meeting: ActiveMeeting = {
   folder: 'C:\\m\\a',
   name: 'Reunião',
   source: { kind: 'window', name: 'Meet' },
+  sourceId: 'window:7:0',
   quality: '1080p',
   hasMic: true,
   hasSystemAudio: true,
@@ -29,7 +36,7 @@ const recordingAt = (clock = clockStart(T0)): RecordingState => ({
 })
 
 interface Sent {
-  target: 'bar' | 'note'
+  target: 'bar' | 'note' | 'sources'
   event: string
   payload: unknown
 }
@@ -44,6 +51,13 @@ function createHarness(overrides: Partial<FloatingDeps> = {}) {
   const now = { value: T0 }
   const bar = { created: 0, closed: 0, positions: [] as Point[], heights: [] as number[] }
   const note = {
+    created: 0,
+    closed: 0,
+    visible: false,
+    shown: [] as Point[],
+    hidden: 0
+  }
+  const picker = {
     created: 0,
     closed: 0,
     visible: false,
@@ -104,6 +118,23 @@ function createHarness(overrides: Partial<FloatingDeps> = {}) {
         close: () => note.closed++
       }
     },
+    createSourcePicker: () => {
+      picker.created++
+      return {
+        showFocused: (position) => {
+          picker.visible = true
+          picker.shown.push(position)
+        },
+        hide: () => {
+          picker.visible = false
+          picker.hidden++
+        },
+        isVisible: () => picker.visible,
+        send: <E extends IpcEventName>(event: E, payload: IpcEventPayload<E>) =>
+          sent.push({ target: 'sources', event, payload }),
+        close: () => picker.closed++
+      }
+    },
     shortcuts: {
       register: (accelerator, callback) => {
         if (shortcut.throws) throw new Error('acelerador inválido')
@@ -151,6 +182,7 @@ function createHarness(overrides: Partial<FloatingDeps> = {}) {
     now,
     bar,
     note,
+    picker,
     restored,
     order,
     tray,
@@ -531,5 +563,119 @@ describe('FloatingController: Anotações', () => {
     h.setState({ phase: 'finalizing', meeting, clock: clockStart(T0) })
     expect(h.note.closed).toBe(1)
     expect(h.main.shown).toBe(1)
+  })
+})
+
+describe('FloatingController: lista de Fontes', () => {
+  it('abre abaixo da barra, guarda o foco e fecha ao escolher devolvendo o foco', () => {
+    const h = createHarness()
+    h.setState(recordingAt())
+    expect(h.picker.created).toBe(1)
+    h.controller.toggleSourcePicker()
+    expect(h.picker.visible).toBe(true)
+    const bar = h.bar.positions[0]
+    expect(h.picker.shown[0]?.y).toBe((bar?.y ?? 0) + BAR_SIZE.height + 8)
+    expect(h.picker.shown[0]?.x).toBe(
+      Math.round((bar?.x ?? 0) + (BAR_SIZE.width - SOURCE_WINDOW_SIZE.width) / 2)
+    )
+
+    h.controller.closeSourcePicker(true)
+    expect(h.picker.visible).toBe(false)
+    expect(h.restored).toEqual([4242])
+    // Fechar de novo (a janela perde o foco ao esconder) não devolve o foco outra vez.
+    h.controller.closeSourcePicker(true)
+    expect(h.restored).toEqual([4242])
+  })
+
+  it('perder o foco para outro app fecha sem puxar o foco de volta', () => {
+    const h = createHarness()
+    h.setState(recordingAt())
+    h.controller.toggleSourcePicker()
+    h.controller.closeSourcePicker(false)
+    expect(h.picker.visible).toBe(false)
+    expect(h.restored).toEqual([])
+  })
+
+  it('o botão de novo com a lista aberta fecha', () => {
+    const h = createHarness()
+    h.setState(recordingAt())
+    h.controller.toggleSourcePicker()
+    h.controller.toggleSourcePicker()
+    expect(h.picker.visible).toBe(false)
+    expect(h.restored).toEqual([4242])
+  })
+
+  it('funciona pausado', () => {
+    const h = createHarness()
+    h.setState(recordingAt())
+    h.setState({
+      phase: 'paused',
+      meeting,
+      clock: clockPause(clockStart(T0), T0 + 1000),
+      warnings: []
+    })
+    h.controller.toggleSourcePicker()
+    expect(h.picker.visible).toBe(true)
+  })
+
+  it('só áudio: não há lista de Fontes', () => {
+    const h = createHarness()
+    h.setState({
+      phase: 'recording',
+      meeting: {
+        ...meeting,
+        source: { kind: 'none', name: null },
+        sourceId: null,
+        videoSize: null
+      },
+      clock: clockStart(T0),
+      warnings: []
+    })
+    expect(h.picker.created).toBe(0)
+    h.controller.toggleSourcePicker()
+    expect(h.picker.shown).toEqual([])
+  })
+
+  it('fora da gravação, ignora o pedido', () => {
+    const h = createHarness()
+    h.controller.toggleSourcePicker()
+    expect(h.picker.created).toBe(0)
+    h.setState(recordingAt())
+    h.state.value = { phase: 'idle', finished: null }
+    h.controller.toggleSourcePicker()
+    expect(h.picker.shown).toEqual([])
+  })
+
+  it('a lista recebe o estado da gravação (a Fonte atual muda), mas não os níveis', () => {
+    const h = createHarness()
+    h.setState(recordingAt())
+    h.controller.forwardToBar('recording:state', recordingAt())
+    h.controller.forwardToBar('recording:level', { mic: 0.5, system: 0.1 })
+    expect(h.sent.filter((item) => item.target === 'sources').map((item) => item.event)).toEqual([
+      'recording:state'
+    ])
+  })
+
+  it('parar com a lista aberta fecha tudo', () => {
+    const h = createHarness()
+    h.setState(recordingAt())
+    h.controller.toggleSourcePicker()
+    h.setState({ phase: 'finalizing', meeting, clock: clockStart(T0) })
+    expect(h.picker.closed).toBe(1)
+    expect(h.main.shown).toBe(1)
+    // Nada a devolver: o foco volta para o app principal, não para a janela anterior.
+    h.controller.closeSourcePicker(true)
+    expect(h.restored).toEqual([])
+  })
+
+  it('se a lista não abre (erro), a barra e a gravação seguem', () => {
+    const h = createHarness({
+      createSourcePicker: () => {
+        throw new Error('sem janela')
+      }
+    })
+    h.setState(recordingAt())
+    expect(h.main.hidden).toBe(0)
+    expect(h.log.some((line) => line.includes('falha ao abrir a barra'))).toBe(true)
   })
 })

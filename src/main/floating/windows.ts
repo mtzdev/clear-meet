@@ -1,11 +1,20 @@
 import { join } from 'node:path'
 import { BrowserWindow, screen } from 'electron'
-import { BAR_SIZE, NOTE_WINDOW_SIZE, type Point, type Rect } from '@shared/floating'
+import {
+  BAR_SIZE,
+  NOTE_WINDOW_SIZE,
+  SOURCE_WINDOW_SIZE,
+  type Point,
+  type Rect,
+  type Size
+} from '@shared/floating'
+import { OUTLINE_WIDTH } from '@shared/outline'
 import type { IpcEventName, IpcEventPayload } from '@shared/ipc'
-import type { BarHandle, NoteHandle } from './controller'
+import type { BarHandle, NoteHandle, PopupHandle, SourceHandle } from './controller'
+import type { OutlineHandle } from './outline'
 
 /** Páginas da entrada `floating.html`: a mesma página, escolhida pelo hash. */
-type FloatingView = 'bar' | 'note'
+type FloatingView = 'bar' | 'note' | 'sources'
 
 interface WindowContext {
   /** Página `floating.html` do servidor de desenvolvimento (`ELECTRON_RENDERER_URL`) ou `null`. */
@@ -120,16 +129,20 @@ export function createBarWindow(
   }
 }
 
-/** O campo de Anotação: criado oculto no início da gravação, para abrir sem demora. */
-export function createNoteWindow(context: WindowContext): NoteHandle {
-  const window = new BrowserWindow({
-    ...baseOptions(context),
-    ...NOTE_WINDOW_SIZE,
-    title: 'ClearMeet (Anotação)'
-  })
+/**
+ * Janelinha oculta que abre ao lado da barra, com o foco do teclado: fora da captura, no topo
+ * de tudo e criada junto com a gravação, para abrir sem demora.
+ */
+function createPopupWindow(
+  context: WindowContext,
+  view: FloatingView,
+  size: Size,
+  title: string
+): PopupHandle {
+  const window = new BrowserWindow({ ...baseOptions(context), ...size, title })
   window.setContentProtection(true)
   lockNavigation(window, context.devUrl)
-  load(window, 'note', context)
+  load(window, view, context)
 
   return {
     showFocused: (position) => {
@@ -145,6 +158,93 @@ export function createNoteWindow(context: WindowContext): NoteHandle {
     },
     isVisible: () => !window.isDestroyed() && window.isVisible(),
     send: (event, payload) => send(window, event, payload),
+    close: () => {
+      if (!window.isDestroyed()) window.destroy()
+    }
+  }
+}
+
+/** O campo de Anotação. */
+export function createNoteWindow(context: WindowContext): NoteHandle {
+  return createPopupWindow(context, 'note', NOTE_WINDOW_SIZE, 'ClearMeet (Anotação)')
+}
+
+/** A lista de telas e janelas para trocar a Fonte durante a gravação. */
+export function createSourcePickerWindow(context: WindowContext): SourceHandle {
+  return createPopupWindow(context, 'sources', SOURCE_WINDOW_SIZE, 'ClearMeet (Fonte)')
+}
+
+/** Página do contorno: só uma borda; a cor entra por `--outline`. */
+function outlinePage(color: string): string {
+  const html =
+    '<!doctype html><meta charset="utf-8"><style>' +
+    `html,body{margin:0;height:100%;background:transparent;overflow:hidden}` +
+    `body{box-sizing:border-box;border:${OUTLINE_WIDTH}px solid var(--outline)}` +
+    `:root{--outline:${color}}</style>`
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
+}
+
+/**
+ * O contorno da tela ou janela gravada: transparente, sem foco, atravessado pelos cliques e
+ * fora da captura (`setContentProtection`), como a barra. Fica abaixo dela: é mostrado já na
+ * criação, antes de a barra carregar e se fixar no topo.
+ */
+export function createOutlineWindow(context: WindowContext, color: string): OutlineHandle {
+  const window = new BrowserWindow({
+    show: false,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    maximizable: false,
+    minimizable: false,
+    fullscreenable: false,
+    focusable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    width: 100,
+    height: 100,
+    title: 'ClearMeet (contorno)',
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
+  })
+  window.setContentProtection(true)
+  window.setIgnoreMouseEvents(true)
+  window.setAlwaysOnTop(true, 'floating')
+  lockNavigation(window, null)
+  window.loadURL(outlinePage(color)).catch((error: unknown) => {
+    context.log?.(`[floating] falha ao carregar o contorno: ${String(error)}`)
+  })
+
+  let current = color
+  return {
+    setBounds: (rect) => {
+      if (window.isDestroyed()) return
+      window.setBounds(rect)
+      // Em monitores com escalas diferentes o tamanho pode sair errado na primeira vez.
+      const applied = window.getBounds()
+      if (applied.width !== rect.width || applied.height !== rect.height) window.setBounds(rect)
+    },
+    setColor: (value) => {
+      if (window.isDestroyed() || value === current) return
+      current = value
+      const apply = (): void => {
+        void window.webContents
+          .executeJavaScript(
+            `document.documentElement.style.setProperty('--outline', ${JSON.stringify(value)})`
+          )
+          .catch(() => undefined)
+      }
+      if (window.webContents.isLoading()) window.webContents.once('did-finish-load', apply)
+      else apply()
+    },
+    show: () => {
+      if (!window.isDestroyed()) window.showInactive()
+    },
+    hide: () => {
+      if (!window.isDestroyed()) window.hide()
+    },
     close: () => {
       if (!window.isDestroyed()) window.destroy()
     }

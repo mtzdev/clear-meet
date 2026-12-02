@@ -13,6 +13,7 @@ import {
   powerSaveBlocker,
   protocol,
   safeStorage,
+  screen,
   session,
   shell
 } from 'electron'
@@ -20,6 +21,7 @@ import { API_KEY_LINKS, isAiProvider } from '@shared/ai'
 import { parseCleanupRequest } from '@shared/cleanup'
 import type { IpcEventName, IpcEventPayload } from '@shared/ipc'
 import { MEDIA_SCHEME } from '@shared/media'
+import { outlineColor, pickDisplayBounds } from '@shared/outline'
 import { normalizeAccelerator } from '@shared/shortcut'
 import {
   assessDisk,
@@ -49,10 +51,17 @@ import { CaptureSources } from './capture/sources'
 import { loadWindowTools } from './capture/window-info'
 import { loadWindowStateProbe } from './capture/window-state'
 import { FloatingController } from './floating/controller'
+import { OutlineController } from './floating/outline'
 import { isShortcutAvailable } from './floating/shortcut-check'
 import { loadForegroundTools } from './floating/foreground'
 import { createRecordingTray } from './floating/tray'
-import { createBarWindow, createNoteWindow, readDisplays } from './floating/windows'
+import {
+  createBarWindow,
+  createNoteWindow,
+  createOutlineWindow,
+  createSourcePickerWindow,
+  readDisplays
+} from './floating/windows'
 import { createIpcHandlers } from './ipc/handlers'
 import { registerIpcHandlers } from './ipc/register'
 import { GroupChatStore } from './groups/chat-store'
@@ -151,6 +160,7 @@ if (!app.requestSingleInstanceLock()) {
 
   let recording: RecordingService | null = null
   let floating: FloatingController | null = null
+  let outline: OutlineController | null = null
   let library: LibraryService | null = null
   let groups: GroupService | null = null
   let compaction: CompactionService | null = null
@@ -233,6 +243,8 @@ if (!app.requestSingleInstanceLock()) {
       sendToRenderer(event, payload)
       floating?.forwardToBar(event, payload)
       if (event === 'recording:state') {
+        // O contorno vem antes da barra: assim a barra fica por cima dele.
+        outline?.onRecordingState(payload as RecordingState)
         floating?.onRecordingState(payload as RecordingState)
         library?.onRecordingState(payload as RecordingState)
         groups?.onRecordingState(payload as RecordingState)
@@ -318,6 +330,7 @@ if (!app.requestSingleInstanceLock()) {
       displays: readDisplays,
       createBar: (position, onMoved) => createBarWindow(windowContext, position, onMoved),
       createNote: () => createNoteWindow(windowContext),
+      createSourcePicker: () => createSourcePickerWindow(windowContext),
       shortcuts: {
         register: (accelerator, callback) =>
           globalShortcut.register(accelerator, callback) &&
@@ -348,6 +361,25 @@ if (!app.requestSingleInstanceLock()) {
       log
     })
     const floatingControls = floating
+
+    outline = new OutlineController({
+      createOutline: () => createOutlineWindow(windowContext, outlineColor(false)),
+      displayBounds: async (sourceId) => {
+        const displayId = await captureSources.displayIdOf(sourceId)
+        const displays = screen
+          .getAllDisplays()
+          .map((display) => ({ id: String(display.id), bounds: display.bounds }))
+        return pickDisplayBounds(displays, displayId, sourceId)
+      },
+      windowFrame: (sourceId) => windowTools.frame(sourceId),
+      toDip: (rect) => screen.screenToDipRect(null, rect),
+      log
+    })
+    const outlineController = outline
+    const onDisplaysChanged = (): void => outlineController.displaysChanged()
+    screen.on('display-metrics-changed', onDisplaysChanged)
+    screen.on('display-added', onDisplaysChanged)
+    screen.on('display-removed', onDisplaysChanged)
 
     const recovery = new RecoveryService({
       meetingsDir,
@@ -907,6 +939,8 @@ if (!app.requestSingleInstanceLock()) {
           resizeBar: (height) => floatingControls.resizeBar(height),
           showMain: () => floatingControls.showMain(),
           openEditor: () => floatingControls.openEditor(),
+          toggleSourcePicker: () => floatingControls.toggleSourcePicker(),
+          closeSourcePicker: (restoreFocus) => floatingControls.closeSourcePicker(restoreFocus),
           beginNote: () => floatingControls.beginNote(),
           saveNote: (text) => floatingControls.saveNote(text),
           cancelNote: () => floatingControls.cancelNote()

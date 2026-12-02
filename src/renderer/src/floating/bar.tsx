@@ -2,6 +2,7 @@ import {
   AppWindow,
   CircleCheck,
   MicOff,
+  MonitorUp,
   NotebookPen,
   Pause,
   Play,
@@ -73,7 +74,7 @@ function StatusLine({
 }
 
 /**
- * Barra flutuante da gravação: `● tempo | nível do mic | avisos | anotar | pausar | parar`.
+ * Barra flutuante da gravação: `● tempo | nível do mic | avisos | trocar tela | anotar | pausar | parar`.
  * A janela principal fica oculta durante a gravação; aqui aparecem também os avisos ativos
  * (janela minimizada, vídeo parou, disco, microfone) e o aviso de atalho indisponível.
  */
@@ -144,6 +145,14 @@ export function FloatingBar() {
           </span>
         )}
 
+        {active && active.meeting.source.kind !== 'none' && (
+          <BarButton
+            label="Trocar a tela ou janela gravada"
+            onClick={() => void window.api.invoke('floating:toggleSourcePicker')}
+          >
+            <MonitorUp aria-hidden />
+          </BarButton>
+        )}
         <BarButton
           label={`Anotar (${info.shortcut})`}
           onClick={() => void window.api.invoke('notes:openEditor')}

@@ -17,11 +17,13 @@ export interface Size {
 export interface Rect extends Point, Size {}
 
 /** Tamanho da barra: a altura cresce quando há uma linha de aviso/feedback (a UI informa). */
-export const BAR_SIZE: Size = { width: 372, height: 52 }
+export const BAR_SIZE: Size = { width: 428, height: 52 }
 export const BAR_MAX_HEIGHT = 140
 /** Distância do topo da área útil à barra, na posição padrão. */
 export const BAR_TOP_MARGIN = 10
 export const NOTE_WINDOW_SIZE: Size = { width: 460, height: 172 }
+/** Janelinha com a lista de telas e janelas para trocar a Fonte durante a gravação. */
+export const SOURCE_WINDOW_SIZE: Size = { width: 600, height: 460 }
 /** Espaço entre a barra e o campo de Anotação. */
 export const NOTE_GAP = 8
 
@@ -101,8 +103,9 @@ export function pickWorkArea(rect: Rect, workAreas: readonly Rect[], primary: Re
 }
 
 /**
- * Onde abrir o campo de Anotação: logo abaixo da barra, centralizado nela; se não houver
- * espaço embaixo (barra arrastada para o rodapé), logo acima. Sempre dentro da área útil.
+ * Onde abrir o campo de Anotação (ou a lista de Fontes): logo abaixo da barra, centralizado
+ * nela; se não houver espaço embaixo (barra arrastada para o rodapé), logo acima. Sempre
+ * dentro da área útil.
  */
 export function placeNoteWindow(bar: Rect, size: Size, area: Rect): Point {
   const below = bar.y + bar.height + NOTE_GAP
